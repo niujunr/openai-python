@@ -80,7 +80,7 @@ class ChatCompletionStream(Generic[ResponseFormatT]):
         exc: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self.close()
+        self._raw_stream.__exit__(exc_type, exc, exc_tb)
 
     def close(self) -> None:
         """
@@ -88,7 +88,7 @@ class ChatCompletionStream(Generic[ResponseFormatT]):
 
         Automatically called if the response body is read to completion.
         """
-        self._response.close()
+        self._raw_stream.close()
 
     def get_final_completion(self) -> ParsedChatCompletion[ResponseFormatT]:
         """Waits until the stream has been read to completion and returns
@@ -163,7 +163,7 @@ class ChatCompletionStreamManager(Generic[ResponseFormatT]):
         exc_tb: TracebackType | None,
     ) -> None:
         if self.__stream is not None:
-            self.__stream.close()
+            self.__stream.__exit__(exc_type, exc, exc_tb)
 
 
 class AsyncChatCompletionStream(Generic[ResponseFormatT]):
@@ -203,7 +203,7 @@ class AsyncChatCompletionStream(Generic[ResponseFormatT]):
         exc: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self._raw_stream.__aexit__(exc_type, exc, exc_tb)
 
     async def close(self) -> None:
         """
@@ -211,7 +211,7 @@ class AsyncChatCompletionStream(Generic[ResponseFormatT]):
 
         Automatically called if the response body is read to completion.
         """
-        await self._response.aclose()
+        await self._raw_stream.close()
 
     async def get_final_completion(self) -> ParsedChatCompletion[ResponseFormatT]:
         """Waits until the stream has been read to completion and returns
@@ -286,7 +286,7 @@ class AsyncChatCompletionStreamManager(Generic[ResponseFormatT]):
         exc_tb: TracebackType | None,
     ) -> None:
         if self.__stream is not None:
-            await self.__stream.close()
+            await self.__stream.__aexit__(exc_type, exc, exc_tb)
 
 
 class ChatCompletionStreamState(Generic[ResponseFormatT]):

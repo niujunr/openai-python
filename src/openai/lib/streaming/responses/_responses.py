@@ -5,6 +5,8 @@ from types import TracebackType
 from typing import Any, List, Generic, Iterable, Awaitable, cast
 from typing_extensions import Self, Callable, Iterator, AsyncIterator
 
+import httpx2
+
 from ._types import ParsedResponseSnapshot
 from ._events import (
     ResponseStreamEvent,
@@ -50,6 +52,10 @@ class ResponseStream(Generic[TextFormatT]):
         self._state = ResponseStreamState(text_format=text_format, input_tools=input_tools)
         self._starting_after = starting_after
 
+    @property
+    def response(self) -> httpx2.Response:
+        return self._response
+
     def __next__(self) -> ResponseStreamEvent[TextFormatT]:
         return self._iterator.__next__()
 
@@ -73,7 +79,7 @@ class ResponseStream(Generic[TextFormatT]):
         exc: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self.close()
+        self._raw_stream.__exit__(exc_type, exc, exc_tb)
 
     def close(self) -> None:
         """
@@ -81,7 +87,7 @@ class ResponseStream(Generic[TextFormatT]):
 
         Automatically called if the response body is read to completion.
         """
-        self._response.close()
+        self._raw_stream.close()
 
     def get_final_response(self) -> ParsedResponse[TextFormatT]:
         """Waits until the stream has been read to completion and returns
@@ -134,7 +140,7 @@ class ResponseStreamManager(Generic[TextFormatT]):
         exc_tb: TracebackType | None,
     ) -> None:
         if self.__stream is not None:
-            self.__stream.close()
+            self.__stream.__exit__(exc_type, exc, exc_tb)
 
 
 class AsyncResponseStream(Generic[TextFormatT]):
@@ -151,6 +157,10 @@ class AsyncResponseStream(Generic[TextFormatT]):
         self._iterator = self.__stream__()
         self._state = ResponseStreamState(text_format=text_format, input_tools=input_tools)
         self._starting_after = starting_after
+
+    @property
+    def response(self) -> httpx2.Response:
+        return self._response
 
     async def __anext__(self) -> ResponseStreamEvent[TextFormatT]:
         return await self._iterator.__anext__()
@@ -175,7 +185,7 @@ class AsyncResponseStream(Generic[TextFormatT]):
         exc: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self._raw_stream.__aexit__(exc_type, exc, exc_tb)
 
     async def close(self) -> None:
         """
@@ -183,7 +193,7 @@ class AsyncResponseStream(Generic[TextFormatT]):
 
         Automatically called if the response body is read to completion.
         """
-        await self._response.aclose()
+        await self._raw_stream.close()
 
     async def get_final_response(self) -> ParsedResponse[TextFormatT]:
         """Waits until the stream has been read to completion and returns
@@ -236,7 +246,7 @@ class AsyncResponseStreamManager(Generic[TextFormatT]):
         exc_tb: TracebackType | None,
     ) -> None:
         if self.__stream is not None:
-            await self.__stream.close()
+            await self.__stream.__aexit__(exc_type, exc, exc_tb)
 
 
 def _output_identity(

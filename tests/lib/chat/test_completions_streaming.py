@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Generic, Callable, Iterator, cast, overload
-from typing_extensions import Literal, TypeVar
+from types import TracebackType
+from typing import Any, Generic, Callable, Iterator, AsyncIterator, cast, overload
+from typing_extensions import Self, Literal, TypeVar
 
 import rich
 import httpx2
@@ -16,14 +17,16 @@ from inline_snapshot import (
 )
 
 import openai
-from openai import OpenAI, AsyncOpenAI
+from openai import OpenAI, Stream, AsyncOpenAI, AsyncStream
 from tests.respx2 import MockRouter
+from openai._types import omit
 from openai._utils import consume_sync_iterator, assert_signatures_in_sync
 from openai._compat import model_copy, model_parse
 from openai.types.chat import ChatCompletionChunk
 from openai.lib.streaming.chat import (
     ContentDoneEvent,
     ChatCompletionStream,
+    AsyncChatCompletionStream,
     ChatCompletionStreamEvent,
     ChatCompletionStreamState,
     ChatCompletionStreamManager,
@@ -1119,6 +1122,214 @@ def test_stream_method_in_sync(sync: bool, client: OpenAI, async_client: AsyncOp
         checking_client.chat.completions.stream,
         exclude_params={"response_format", "stream"},
     )
+
+
+class _WrappedChatStream:
+    def __init__(self, inner: Stream[ChatCompletionChunk]) -> None:
+        self._inner = inner
+        self.response = inner.response
+        self.close_calls = 0
+        self.exit_calls: list[tuple[type[BaseException] | None, BaseException | None, TracebackType | None]] = []
+
+    def __iter__(self) -> Iterator[ChatCompletionChunk]:
+        return iter(self._inner)
+
+    def __next__(self) -> ChatCompletionChunk:
+        return next(self._inner)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.exit_calls.append((exc_type, exc, exc_tb))
+        self._inner.__exit__(exc_type, exc, exc_tb)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._inner.close()
+
+
+class _WrappedAsyncChatStream:
+    def __init__(self, inner: AsyncStream[ChatCompletionChunk]) -> None:
+        self._inner = inner
+        self.response = inner.response
+        self.close_calls = 0
+        self.exit_calls: list[tuple[type[BaseException] | None, BaseException | None, TracebackType | None]] = []
+
+    def __aiter__(self) -> AsyncIterator[ChatCompletionChunk]:
+        return self._inner.__aiter__()
+
+    async def __anext__(self) -> ChatCompletionChunk:
+        return await self._inner.__anext__()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.exit_calls.append((exc_type, exc, exc_tb))
+        await self._inner.__aexit__(exc_type, exc, exc_tb)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await self._inner.close()
+
+
+@pytest.mark.respx2(base_url=base_url)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+async def test_stream_close_delegates_to_raw_stream(
+    client: OpenAI, async_client: AsyncOpenAI, respx2_mock: MockRouter, sync: bool
+) -> None:
+    sse_payload = (
+        'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":0,"model":"gpt-4o",'
+        '"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx2_mock.post("/chat/completions").mock(
+        return_value=httpx2.Response(200, content=sse_payload, headers={"content-type": "text/event-stream"})
+    )
+
+    if sync:
+        raw_stream = client.chat.completions.create(
+            model="gpt-4o", messages=[{"role": "user", "content": "hi"}], stream=True
+        )
+        wrapped = _WrappedChatStream(raw_stream)
+        stream: ChatCompletionStream[object] = ChatCompletionStream(
+            raw_stream=cast(Stream[ChatCompletionChunk], wrapped),
+            response_format=omit,
+            input_tools=omit,
+        )
+        stream.close()
+        assert wrapped.close_calls == 1
+        assert wrapped.exit_calls == []
+        assert raw_stream.response.is_closed
+    else:
+        async_raw_stream = await async_client.chat.completions.create(
+            model="gpt-4o", messages=[{"role": "user", "content": "hi"}], stream=True
+        )
+        async_wrapped = _WrappedAsyncChatStream(async_raw_stream)
+        async_stream: AsyncChatCompletionStream[object] = AsyncChatCompletionStream(
+            raw_stream=cast(AsyncStream[ChatCompletionChunk], async_wrapped),
+            response_format=omit,
+            input_tools=omit,
+        )
+        await async_stream.close()
+        assert async_wrapped.close_calls == 1
+        assert async_wrapped.exit_calls == []
+        assert async_raw_stream.response.is_closed
+
+
+@pytest.mark.respx2(base_url=base_url)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("use_manager", [True, False], ids=["manager", "direct"])
+@pytest.mark.parametrize("raise_exc", [False, True], ids=["normal-exit", "exception-exit"])
+async def test_stream_exit_forwards_exc_info_to_raw_stream(
+    client: OpenAI,
+    async_client: AsyncOpenAI,
+    respx2_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync: bool,
+    use_manager: bool,
+    raise_exc: bool,
+) -> None:
+    sse_payload = (
+        'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":0,"model":"gpt-4o",'
+        '"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    respx2_mock.post("/chat/completions").mock(
+        return_value=httpx2.Response(200, content=sse_payload, headers={"content-type": "text/event-stream"})
+    )
+
+    boom = RuntimeError("chat stream boom")
+
+    if sync:
+        wrapped_holder: list[_WrappedChatStream] = []
+        orig_create = client.chat.completions.create
+
+        def wrapped_create(*args: Any, **kwargs: Any) -> Any:
+            res = orig_create(*args, **kwargs)
+            wrapped = _WrappedChatStream(res)
+            wrapped_holder.append(wrapped)
+            return wrapped
+
+        monkeypatch.setattr(client.chat.completions, "create", wrapped_create)
+
+        if use_manager:
+            ctx: Any = client.chat.completions.stream(model="gpt-4o", messages=[{"role": "user", "content": "hi"}])
+        else:
+            raw = client.chat.completions.create(
+                model="gpt-4o", messages=[{"role": "user", "content": "hi"}], stream=True
+            )
+            ctx = ChatCompletionStream(raw_stream=raw, response_format=omit, input_tools=omit)
+
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="chat stream boom"):
+                with ctx:
+                    raise boom
+            assert len(wrapped_holder) == 1
+            assert len(wrapped_holder[0].exit_calls) == 1
+            exc_type, exc_val, exc_tb = wrapped_holder[0].exit_calls[0]
+            assert exc_type is RuntimeError
+            assert exc_val is boom
+            assert isinstance(exc_tb, TracebackType)
+        else:
+            with ctx:
+                pass
+            assert len(wrapped_holder) == 1
+            assert wrapped_holder[0].exit_calls == [(None, None, None)]
+
+        assert wrapped_holder[0].close_calls == 0
+        assert wrapped_holder[0].response.is_closed
+    else:
+        async_wrapped_holder: list[_WrappedAsyncChatStream] = []
+        orig_async_create = async_client.chat.completions.create
+
+        async def wrapped_async_create(*args: Any, **kwargs: Any) -> Any:
+            res = await orig_async_create(*args, **kwargs)
+            wrapped = _WrappedAsyncChatStream(res)
+            async_wrapped_holder.append(wrapped)
+            return wrapped
+
+        monkeypatch.setattr(async_client.chat.completions, "create", wrapped_async_create)
+
+        if use_manager:
+            async_ctx: Any = async_client.chat.completions.stream(
+                model="gpt-4o", messages=[{"role": "user", "content": "hi"}]
+            )
+        else:
+            async_raw = await async_client.chat.completions.create(
+                model="gpt-4o", messages=[{"role": "user", "content": "hi"}], stream=True
+            )
+            async_ctx = AsyncChatCompletionStream(raw_stream=async_raw, response_format=omit, input_tools=omit)
+
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="chat stream boom"):
+                async with async_ctx:
+                    raise boom
+            assert len(async_wrapped_holder) == 1
+            assert len(async_wrapped_holder[0].exit_calls) == 1
+            exc_type, exc_val, exc_tb = async_wrapped_holder[0].exit_calls[0]
+            assert exc_type is RuntimeError
+            assert exc_val is boom
+            assert isinstance(exc_tb, TracebackType)
+        else:
+            async with async_ctx:
+                pass
+            assert len(async_wrapped_holder) == 1
+            assert async_wrapped_holder[0].exit_calls == [(None, None, None)]
+
+        assert async_wrapped_holder[0].close_calls == 0
+        assert async_wrapped_holder[0].response.is_closed
 
 
 class StreamListener(Generic[ResponseFormatT]):

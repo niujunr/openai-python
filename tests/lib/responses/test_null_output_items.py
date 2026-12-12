@@ -754,6 +754,12 @@ async def test_native_done_event_keeps_captured_call_after_await(sync: bool, mon
             for event in wire:
                 yield event
 
+        def __exit__(self, *_args: object) -> None:
+            self.response.close()
+
+        async def __aexit__(self, *_args: object) -> None:
+            await self.response.aclose()
+
     if sync:
         with OpenAI(api_key="fake-test-key") as client:
             monkeypatch.setattr(client.responses, "create", Mock(return_value=Transport()))

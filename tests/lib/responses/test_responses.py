@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 import json
-from typing_extensions import TypeVar
+from types import TracebackType
+from typing import Any, Iterator, AsyncIterator, cast
+from typing_extensions import Self, TypeVar, assert_type
 
+import httpx2
 import pytest
 from inline_snapshot import snapshot
 
-from openai import OpenAI, AsyncOpenAI
+from openai import OpenAI, Stream, AsyncOpenAI, AsyncStream
 from tests.respx2 import MockRouter
 from openai._types import omit
 from openai._utils import assert_signatures_in_sync
 from openai._models import construct_type_unchecked
-from openai.types.responses import Response, ResponseCreatedEvent, ResponseOutputItemAddedEvent, response_create_params
+from openai.types.responses import (
+    Response,
+    ResponseStreamEvent as RawResponseStreamEvent,
+    ResponseCreatedEvent,
+    ResponseOutputItemAddedEvent,
+    response_create_params,
+)
 from openai.lib._parsing._responses import parse_response
+from openai.lib.streaming.responses import ResponseStream, AsyncResponseStream
 from openai.lib.streaming.responses._responses import ResponseStreamState
 
 from ...conftest import base_url
@@ -288,3 +298,232 @@ def test_stream_state_ignores_output_item_added_with_null_item() -> None:
 
     assert events == []
     assert state.accumulate_event(added).output == []
+
+
+class _WrappedResponseStream:
+    def __init__(self, inner: Stream[RawResponseStreamEvent]) -> None:
+        self._inner = inner
+        self.response = inner.response
+        self.close_calls = 0
+        self.exit_calls: list[tuple[type[BaseException] | None, BaseException | None, TracebackType | None]] = []
+
+    def __iter__(self) -> Iterator[RawResponseStreamEvent]:
+        return iter(self._inner)
+
+    def __next__(self) -> RawResponseStreamEvent:
+        return next(self._inner)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.exit_calls.append((exc_type, exc, exc_tb))
+        self._inner.__exit__(exc_type, exc, exc_tb)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._inner.close()
+
+
+class _WrappedAsyncResponseStream:
+    def __init__(self, inner: AsyncStream[RawResponseStreamEvent]) -> None:
+        self._inner = inner
+        self.response = inner.response
+        self.close_calls = 0
+        self.exit_calls: list[tuple[type[BaseException] | None, BaseException | None, TracebackType | None]] = []
+
+    def __aiter__(self) -> AsyncIterator[RawResponseStreamEvent]:
+        return self._inner.__aiter__()
+
+    async def __anext__(self) -> RawResponseStreamEvent:
+        return await self._inner.__anext__()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.exit_calls.append((exc_type, exc, exc_tb))
+        await self._inner.__aexit__(exc_type, exc, exc_tb)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await self._inner.close()
+
+
+@pytest.mark.respx2(base_url=base_url)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+async def test_response_stream_exposes_response_property(
+    client: OpenAI, async_client: AsyncOpenAI, respx2_mock: MockRouter, sync: bool
+) -> None:
+    respx2_mock.post("/responses").respond(
+        status_code=200,
+        content="data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream", "x-request-id": "req_response_stream_123"},
+    )
+
+    if sync:
+        with client.responses.stream(model="gpt-4o-mini", input="hello") as stream:
+            assert_type(stream.response, httpx2.Response)
+            assert isinstance(stream.response, httpx2.Response)
+            assert stream.response is stream._response
+            assert stream.response.status_code == 200
+            assert stream.response.headers["x-request-id"] == "req_response_stream_123"
+            assert list(stream) == []
+        assert stream.response.is_closed
+    else:
+        async with async_client.responses.stream(model="gpt-4o-mini", input="hello") as async_stream:
+            assert_type(async_stream.response, httpx2.Response)
+            assert isinstance(async_stream.response, httpx2.Response)
+            assert async_stream.response is async_stream._response
+            assert async_stream.response.status_code == 200
+            assert async_stream.response.headers["x-request-id"] == "req_response_stream_123"
+            assert [event async for event in async_stream] == []
+        assert async_stream.response.is_closed
+
+
+@pytest.mark.respx2(base_url=base_url)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+async def test_response_stream_close_delegates_to_raw_stream(
+    client: OpenAI, async_client: AsyncOpenAI, respx2_mock: MockRouter, sync: bool
+) -> None:
+    respx2_mock.post("/responses").respond(
+        status_code=200,
+        content="data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+    if sync:
+        raw_stream = client.responses.create(model="gpt-4o-mini", input="hello", stream=True)
+        wrapped = _WrappedResponseStream(raw_stream)
+        stream: ResponseStream[object] = ResponseStream(
+            raw_stream=cast(Stream[RawResponseStreamEvent], wrapped),
+            text_format=omit,
+            input_tools=omit,
+            starting_after=None,
+        )
+        assert stream.response is raw_stream.response
+        stream.close()
+        assert wrapped.close_calls == 1
+        assert wrapped.exit_calls == []
+        assert stream.response.is_closed
+    else:
+        async_raw_stream = await async_client.responses.create(model="gpt-4o-mini", input="hello", stream=True)
+        async_wrapped = _WrappedAsyncResponseStream(async_raw_stream)
+        async_stream: AsyncResponseStream[object] = AsyncResponseStream(
+            raw_stream=cast(AsyncStream[RawResponseStreamEvent], async_wrapped),
+            text_format=omit,
+            input_tools=omit,
+            starting_after=None,
+        )
+        assert async_stream.response is async_raw_stream.response
+        await async_stream.close()
+        assert async_wrapped.close_calls == 1
+        assert async_wrapped.exit_calls == []
+        assert async_stream.response.is_closed
+
+
+@pytest.mark.respx2(base_url=base_url)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("use_manager", [True, False], ids=["manager", "direct"])
+@pytest.mark.parametrize("raise_exc", [False, True], ids=["normal-exit", "exception-exit"])
+async def test_response_stream_exit_forwards_exc_info_to_raw_stream(
+    client: OpenAI,
+    async_client: AsyncOpenAI,
+    respx2_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync: bool,
+    use_manager: bool,
+    raise_exc: bool,
+) -> None:
+    respx2_mock.post("/responses").respond(
+        status_code=200,
+        content="data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+    boom = RuntimeError("response stream boom")
+
+    if sync:
+        wrapped_holder: list[_WrappedResponseStream] = []
+        orig_create = client.responses.create
+
+        def wrapped_create(*args: Any, **kwargs: Any) -> Any:
+            res = orig_create(*args, **kwargs)
+            wrapped = _WrappedResponseStream(res)
+            wrapped_holder.append(wrapped)
+            return wrapped
+
+        monkeypatch.setattr(client.responses, "create", wrapped_create)
+
+        if use_manager:
+            ctx: Any = client.responses.stream(model="gpt-4o-mini", input="hello")
+        else:
+            raw = client.responses.create(model="gpt-4o-mini", input="hello", stream=True)
+            ctx = ResponseStream(raw_stream=raw, text_format=omit, input_tools=omit, starting_after=None)
+
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="response stream boom"):
+                with ctx:
+                    raise boom
+            assert len(wrapped_holder) == 1
+            assert len(wrapped_holder[0].exit_calls) == 1
+            exc_type, exc_val, exc_tb = wrapped_holder[0].exit_calls[0]
+            assert exc_type is RuntimeError
+            assert exc_val is boom
+            assert isinstance(exc_tb, TracebackType)
+        else:
+            with ctx:
+                pass
+            assert len(wrapped_holder) == 1
+            assert wrapped_holder[0].exit_calls == [(None, None, None)]
+
+        assert wrapped_holder[0].close_calls == 0
+        assert wrapped_holder[0].response.is_closed
+    else:
+        async_wrapped_holder: list[_WrappedAsyncResponseStream] = []
+        orig_async_create = async_client.responses.create
+
+        async def wrapped_async_create(*args: Any, **kwargs: Any) -> Any:
+            res = await orig_async_create(*args, **kwargs)
+            wrapped = _WrappedAsyncResponseStream(res)
+            async_wrapped_holder.append(wrapped)
+            return wrapped
+
+        monkeypatch.setattr(async_client.responses, "create", wrapped_async_create)
+
+        if use_manager:
+            async_ctx: Any = async_client.responses.stream(model="gpt-4o-mini", input="hello")
+        else:
+            async_raw = await async_client.responses.create(model="gpt-4o-mini", input="hello", stream=True)
+            async_ctx = AsyncResponseStream(
+                raw_stream=async_raw, text_format=omit, input_tools=omit, starting_after=None
+            )
+
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="response stream boom"):
+                async with async_ctx:
+                    raise boom
+            assert len(async_wrapped_holder) == 1
+            assert len(async_wrapped_holder[0].exit_calls) == 1
+            exc_type, exc_val, exc_tb = async_wrapped_holder[0].exit_calls[0]
+            assert exc_type is RuntimeError
+            assert exc_val is boom
+            assert isinstance(exc_tb, TracebackType)
+        else:
+            async with async_ctx:
+                pass
+            assert len(async_wrapped_holder) == 1
+            assert async_wrapped_holder[0].exit_calls == [(None, None, None)]
+
+        assert async_wrapped_holder[0].close_calls == 0
+        assert async_wrapped_holder[0].response.is_closed
